@@ -36,7 +36,7 @@
 #define ILI9341_VER_RES       320
 #define ILI9341_BUF_LINES     16        /* flush buffer rows: 240*16*2 = 7.5 KB */
 #define ILI9341_SPI_TIMEOUT   200
-#define ILI9341_MADCTL        0x00      /* portrait 240x320 (0x08 mirrors the image on this module) */
+#define ILI9341_MADCTL        0x84      /* portrait 240x320: MY + ML (verified on this module) */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -335,41 +335,6 @@ static void led_anim_cb(void * obj, int32_t v)
     lv_led_set_brightness(obj, (uint8_t)v);
 }
 
-/* ============================ MADCTL orientation scan ============================
- * Temporary bring-up aid: shows each candidate orientation for 3 s with a big
- * label. Tell which number looks upright, then it becomes ILI9341_MADCTL. */
-static void madctl_scan(void)
-{
-    static const uint8_t candidates[] = {0x00, 0x08, 0x80, 0x88, 0x04, 0x0C, 0x84, 0x8C};
-    lv_obj_t * scr = lv_obj_create(NULL);
-    lv_obj_t * lbl;
-    uint32_t i;
-
-    lv_obj_set_style_bg_color(scr, lv_color_hex(0x10141C), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
-
-    lbl = lv_label_create(scr);
-    lv_label_set_text(lbl, "Which one looks upright?");
-    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 40);
-
-    lv_obj_t * val = lv_label_create(scr);
-    lv_obj_set_style_text_font(val, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(val, lv_color_white(), 0);
-    lv_obj_center(val);
-
-    lv_scr_load(scr);
-
-    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        ili9341_set_madctl(candidates[i]);
-        lv_label_set_text_fmt(val, "MADCTL 0x%02X", candidates[i]);
-        uint32_t t0 = lv_tick_get();
-        while (lv_tick_elaps(t0) < 3000) {
-            lv_timer_handler();
-            HAL_Delay(5);
-        }
-    }
-}
-
 /* ============================ screens ============================ */
 
 static void create_screen1(void)
@@ -607,9 +572,6 @@ int main(void)
   /* Note: the dark theme (blue primary, red secondary) is applied by
    * lv_disp_drv_register() itself; calling lv_theme_default_init again
    * would just create an unused second theme */
-
-  /* Find the correct panel orientation (remove once ILI9341_MADCTL is known) */
-  madctl_scan();
 
   /* Demo UI.
    * lv_disp_drv_register() already created its own default screen and set it
