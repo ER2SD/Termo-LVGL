@@ -36,7 +36,7 @@
 #define ILI9341_VER_RES       320
 #define ILI9341_BUF_LINES     16        /* flush buffer rows: 240*16*2 = 7.5 KB */
 #define ILI9341_SPI_TIMEOUT   200
-#define ILI9341_MADCTL        0x08      /* portrait 240x320; use 0x00 if red/blue look swapped */
+#define ILI9341_MADCTL        0x00      /* portrait 240x320 (0x08 mirrors the image on this module) */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -166,6 +166,50 @@ static void ili9341_init(void)
     HAL_Delay(20);
 }
 
+/* ============================ XPT2046 touch driver ============================
+ * XPT2046 (resistive) on SPI2: SCK=PB13 MISO=PB14 MOSI=PB15 (SDA), CS=PB12, PENIRQ=PB11
+ * Protocol: CS low -> 1 byte command -> XPT2046 shifts out 16 bits (12-bit value MSB
+ * first + 4 padding bits). Commands: 0xD2 = X, 0xD0 = Y, 0x90 = pressure. */
+
+static void t_cs(uint8_t level)
+{
+    HAL_GPIO_WritePin(T_CS_GPIO_Port, T_CS_Pin, level ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static uint16_t xpt2046_read(uint8_t cmd)
+{
+    uint8_t tx[3] = {cmd, 0xFF, 0xFF};
+    uint8_t rx[3] = {0};
+
+    t_cs(0);
+    HAL_SPI_TransmitReceive(&hspi2, tx, rx, 3, ILI9341_SPI_TIMEOUT);
+    t_cs(1);
+
+    /* 12-bit result = low nibble of rx[1] (bits 11..8) + high nibble of rx[2] (bits 3..0) */
+    return (uint16_t)(((rx[1] & 0x0F) << 8) | ((rx[2] & 0xF0) >> 4));
+}
+
+static void touch_read_cb(lv_indev_drv_t * i, lv_indev_data_t * data)
+{
+    (void)i;
+
+    /* PENIRQ is active low while the finger is on the pad */
+    if (HAL_GPIO_ReadPin(T_IRQ_GPIO_Port, T_IRQ_Pin) == GPIO_PIN_RESET) {
+        uint16_t x = xpt2046_read(0xD2);
+        uint16_t y = xpt2046_read(0xD0);
+
+        data->point.x = (lv_coord_t)((int32_t)x * (ILI9341_HOR_RES - 1) / 4095);
+        data->point.y = (lv_coord_t)((int32_t)y * (ILI9341_VER_RES - 1) / 4095);
+        if (data->point.x > ILI9341_HOR_RES - 1) data->point.x = ILI9341_HOR_RES - 1;
+        if (data->point.y > ILI9341_VER_RES - 1) data->point.y = ILI9341_VER_RES - 1;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->point.x = 0;
+        data->point.y = 0;
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
+
 /* ============================ LVGL glue ============================ */
 
 static void lv_flush_cb(lv_disp_drv_t * d, const lv_area_t * area, lv_color_t * color_p)
@@ -255,6 +299,14 @@ static void clock_timer_cb(lv_timer_t * t)
         lv_label_set_text_fmt(clock_label, "%02u:%02u:%02u",
                               time.Hours, time.Minutes, time.Seconds);
     }
+}
+
+/* tap on the chart pushes a new random value into both series */
+static void chart_event_cb(lv_event_t * e)
+{
+    (void)e;
+    lv_chart_set_next_value(chart, chart_ser1, (int32_t)lv_rand(0, 100));
+    lv_chart_set_next_value(chart, chart_ser2, (int32_t)lv_rand(0, 100));
 }
 
 static void chart_timer_cb(lv_timer_t * t)
@@ -395,6 +447,7 @@ static void create_screen2(void)
     lv_chart_set_range(chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
     chart_ser1 = lv_chart_add_series(chart, lv_color_hex(0x34C759), LV_CHART_AXIS_PRIMARY_Y);
     chart_ser2 = lv_chart_add_series(chart, lv_color_hex(0x007AFF), LV_CHART_AXIS_PRIMARY_Y);
+    lv_obj_add_event_cb(chart, chart_event_cb, LV_EVENT_CLICKED, NULL);
     for (int i = 0; i < 8; i++) {
         lv_chart_set_next_value(chart, chart_ser1, 40 + (i % 3) * 10);
         lv_chart_set_next_value(chart, chart_ser2, 30 + (i % 4) * 8);
@@ -504,6 +557,13 @@ int main(void)
   indev_drv.type = LV_INDEV_TYPE_KEYPAD;
   indev_drv.read_cb = keypad_read_cb;
   indev = lv_indev_drv_register(&indev_drv);
+
+  /* XPT2046 resistive touch on SPI2 */
+  static lv_indev_drv_t touch_drv;
+  lv_indev_drv_init(&touch_drv);
+  touch_drv.type = LV_INDEV_TYPE_POINTER;
+  touch_drv.read_cb = touch_read_cb;
+  lv_indev_drv_register(&touch_drv);
 
   /* Note: the dark theme (blue primary, red secondary) is applied by
    * lv_disp_drv_register() itself; calling lv_theme_default_init again
