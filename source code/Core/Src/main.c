@@ -166,6 +166,27 @@ static void ili9341_init(void)
     HAL_Delay(20);
 }
 
+/* Bring-up test: fill the whole panel with one solid color (no LVGL involved) */
+static void ili9341_fill(uint16_t color)
+{
+    static uint8_t buf[ILI9341_HOR_RES * 2];
+    uint32_t i;
+
+    for (i = 0; i < ILI9341_HOR_RES; i++) {
+        buf[2 * i]     = (uint8_t)(color >> 8);   /* 8-bit SPI: high byte first */
+        buf[2 * i + 1] = (uint8_t)color;
+    }
+
+    ili9341_set_window(0, 0, ILI9341_HOR_RES - 1, ILI9341_VER_RES - 1);
+    ili9341_write_cmd(0x2C);             /* RAMWR */
+    ili9341_dc(1);
+    ili9341_cs(0);
+    for (i = 0; i < ILI9341_VER_RES; i++) {
+        HAL_SPI_Transmit(&hspi1, buf, sizeof(buf), ILI9341_SPI_TIMEOUT);
+    }
+    ili9341_cs(1);
+}
+
 /* ============================ LVGL glue ============================ */
 
 static void lv_flush_cb(lv_disp_drv_t * d, const lv_area_t * area, lv_color_t * color_p)
@@ -485,6 +506,17 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* Bring the display out of reset and initialize the ILI9341 */
   ili9341_init();
+
+  /* Bring-up test: solid colors, one every 2 s.
+   * If you see them, the ILI9341/SPI/backlight are fine and the problem
+   * is in the LVGL glue. If the screen stays black, it is a hardware
+   * issue (wiring, power, backlight, reset). */
+  ili9341_fill(0xF800);                   /* red */
+  HAL_Delay(2000);
+  ili9341_fill(0x07E0);                   /* green */
+  HAL_Delay(2000);
+  ili9341_fill(0x001F);                   /* blue */
+  HAL_Delay(2000);
 
   /* LVGL: display and input device (tick source: HAL_GetTick via lv_conf.h) */
   lv_init();
