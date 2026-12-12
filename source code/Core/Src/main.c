@@ -142,9 +142,14 @@ static void ili9341_set_window(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y
     ili9341_write_data(d, 4);
 }
 
+static void ili9341_set_madctl(uint8_t madctl)
+{
+    ili9341_write_cmd(0x36);
+    ili9341_write_data(&madctl, 1);
+}
+
 static void ili9341_init(void)
 {
-    uint8_t madctl = ILI9341_MADCTL;
     uint8_t colmod = 0x05;               /* 16-bit/pixel (RGB565) */
 
     HAL_GPIO_WritePin(RESET_GPIO_Port, RESET_Pin, GPIO_PIN_SET);
@@ -158,8 +163,7 @@ static void ili9341_init(void)
     HAL_Delay(150);
     ili9341_write_cmd(0x11);             /* SLPOUT  */
     HAL_Delay(120);
-    ili9341_write_cmd(0x36);
-    ili9341_write_data(&madctl, 1);
+    ili9341_set_madctl(ILI9341_MADCTL);
     ili9341_write_cmd(0x3A);
     ili9341_write_data(&colmod, 1);
     ili9341_write_cmd(0x29);             /* DISPON  */
@@ -329,6 +333,41 @@ static void chart_timer_cb(lv_timer_t * t)
 static void led_anim_cb(void * obj, int32_t v)
 {
     lv_led_set_brightness(obj, (uint8_t)v);
+}
+
+/* ============================ MADCTL orientation scan ============================
+ * Temporary bring-up aid: shows each candidate orientation for 3 s with a big
+ * label. Tell which number looks upright, then it becomes ILI9341_MADCTL. */
+static void madctl_scan(void)
+{
+    static const uint8_t candidates[] = {0x00, 0x08, 0x80, 0x88, 0x04, 0x0C, 0x84, 0x8C};
+    lv_obj_t * scr = lv_obj_create(NULL);
+    lv_obj_t * lbl;
+    uint32_t i;
+
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x10141C), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
+
+    lbl = lv_label_create(scr);
+    lv_label_set_text(lbl, "Which one looks upright?");
+    lv_obj_align(lbl, LV_ALIGN_TOP_MID, 0, 40);
+
+    lv_obj_t * val = lv_label_create(scr);
+    lv_obj_set_style_text_font(val, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(val, lv_color_white(), 0);
+    lv_obj_center(val);
+
+    lv_scr_load(scr);
+
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        ili9341_set_madctl(candidates[i]);
+        lv_label_set_text_fmt(val, "MADCTL 0x%02X", candidates[i]);
+        uint32_t t0 = lv_tick_get();
+        while (lv_tick_elaps(t0) < 3000) {
+            lv_timer_handler();
+            HAL_Delay(5);
+        }
+    }
 }
 
 /* ============================ screens ============================ */
@@ -568,6 +607,9 @@ int main(void)
   /* Note: the dark theme (blue primary, red secondary) is applied by
    * lv_disp_drv_register() itself; calling lv_theme_default_init again
    * would just create an unused second theme */
+
+  /* Find the correct panel orientation (remove once ILI9341_MADCTL is known) */
+  madctl_scan();
 
   /* Demo UI.
    * lv_disp_drv_register() already created its own default screen and set it
