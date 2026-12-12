@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "lvgl.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,7 +31,12 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* ILI9341 2.8" TFT: 240x320, SPI1 (PA5 SCK, PA6 MISO, PA7 MOSI), DC=PA11, CS=PA12, RST=PA15 */
+#define ILI9341_HOR_RES       240
+#define ILI9341_VER_RES       320
+#define ILI9341_BUF_LINES     16        /* flush buffer rows: 240*16*2 = 7.5 KB */
+#define ILI9341_SPI_TIMEOUT   200
+#define ILI9341_MADCTL        0x08      /* portrait 240x320; use 0x00 if red/blue look swapped */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,7 +58,24 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
+static lv_disp_t * disp;
+static lv_indev_t   * indev;
+/* uint32_t keeps the buffer 4-byte aligned as required by LVGL */
+static uint32_t disp_buf[(ILI9341_HOR_RES * ILI9341_BUF_LINES) / 2];
 
+static lv_obj_t * arc;
+static lv_obj_t * slider;
+static lv_obj_t * bar;
+static lv_obj_t * temp_label;
+static lv_obj_t * clock_label;
+static lv_obj_t * chart;
+static lv_obj_t * color_label;
+static lv_obj_t * led;
+static lv_chart_series_t * chart_ser1;
+static lv_chart_series_t * chart_ser2;
+static lv_obj_t * screen1;
+static lv_obj_t * screen2;
+static uint32_t led_blink_ms;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -73,6 +95,353 @@ static void MX_TIM3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* ============================ ILI9341 driver ============================ */
+
+static void ili9341_dc(uint8_t level)
+{
+    HAL_GPIO_WritePin(DC_GPIO_Port, DC_Pin, level ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void ili9341_cs(uint8_t level)
+{
+    HAL_GPIO_WritePin(CS_GPIO_Port, CS_Pin, level ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void ili9341_write_cmd(uint8_t cmd)
+{
+    ili9341_dc(0);
+    ili9341_cs(0);
+    HAL_SPI_Transmit(&hspi1, &cmd, 1, ILI9341_SPI_TIMEOUT);
+    ili9341_cs(1);
+}
+
+static void ili9341_write_data(const uint8_t * data, uint16_t len)
+{
+    ili9341_dc(1);
+    ili9341_cs(0);
+    HAL_SPI_Transmit(&hspi1, (uint8_t *)data, len, ILI9341_SPI_TIMEOUT);
+    ili9341_cs(1);
+}
+
+static void ili9341_set_window(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2)
+{
+    uint8_t d[4];
+
+    d[0] = (uint8_t)(x1 >> 8);
+    d[1] = (uint8_t)x1;
+    d[2] = (uint8_t)(x2 >> 8);
+    d[3] = (uint8_t)x2;
+    ili9341_write_cmd(0x2A);
+    ili9341_write_data(d, 4);
+
+    d[0] = (uint8_t)(y1 >> 8);
+    d[1] = (uint8_t)y1;
+    d[2] = (uint8_t)(y2 >> 8);
+    d[3] = (uint8_t)y2;
+    ili9341_write_cmd(0x2B);
+    ili9341_write_data(d, 4);
+}
+
+static void ili9341_init(void)
+{
+    uint8_t madctl = ILI9341_MADCTL;
+    uint8_t colmod = 0x05;               /* 16-bit/pixel (RGB565) */
+
+    HAL_GPIO_WritePin(RESET_GPIO_Port, RESET_Pin, GPIO_PIN_SET);
+    HAL_Delay(100);
+    HAL_GPIO_WritePin(RESET_GPIO_Port, RESET_Pin, GPIO_PIN_RESET);
+    HAL_Delay(100);
+    HAL_GPIO_WritePin(RESET_GPIO_Port, RESET_Pin, GPIO_PIN_SET);
+    HAL_Delay(200);
+
+    ili9341_write_cmd(0x01);             /* SWRESET */
+    HAL_Delay(150);
+    ili9341_write_cmd(0x11);             /* SLPOUT  */
+    HAL_Delay(120);
+    ili9341_write_cmd(0x36);
+    ili9341_write_data(&madctl, 1);
+    ili9341_write_cmd(0x3A);
+    ili9341_write_data(&colmod, 1);
+    ili9341_write_cmd(0x29);             /* DISPON  */
+    HAL_Delay(20);
+}
+
+/* ============================ LVGL glue ============================ */
+
+static void lv_flush_cb(lv_disp_drv_t * d, const lv_area_t * area, lv_color_t * color_p)
+{
+    uint32_t px_count = (uint32_t)(area->x2 - area->x1 + 1) * (area->y2 - area->y1 + 1);
+    uint32_t i;
+
+    /* 8-bit SPI sends each byte separately: swap the two bytes of every
+     * 16-bit pixel so the ILI9341 receives MSB (R channel) first */
+    for (i = 0; i < px_count; i++) {
+        uint8_t * b = (uint8_t *)&color_p[i];
+        uint8_t tmp = b[0];
+        b[0] = b[1];
+        b[1] = tmp;
+    }
+
+    ili9341_set_window((uint16_t)area->x1, (uint16_t)area->y1,
+                       (uint16_t)area->x2, (uint16_t)area->y2);
+    ili9341_write_cmd(0x2C);             /* RAMWR */
+    ili9341_dc(1);
+    ili9341_cs(0);
+    HAL_SPI_Transmit(&hspi1, (uint8_t *)color_p, (uint16_t)(px_count * 2), ILI9341_SPI_TIMEOUT);
+    ili9341_cs(1);
+
+    lv_disp_flush_ready(d);
+}
+
+/* 3 buttons (active low, pull-up) as a keypad: PB0=left PB1=enter PB2=right.
+ * key value 0 means "no key pressed" */
+static void keypad_read_cb(lv_indev_drv_t * i, lv_indev_data_t * data)
+{
+    uint32_t key = 0;
+
+    if (HAL_GPIO_ReadPin(left_key_GPIO_Port, left_key_Pin) == GPIO_PIN_RESET) {
+        key = LV_KEY_LEFT;
+    } else if (HAL_GPIO_ReadPin(centr_key_GPIO_Port, centr_key_Pin) == GPIO_PIN_RESET) {
+        key = LV_KEY_ENTER;
+    } else if (HAL_GPIO_ReadPin(right_key_GPIO_Port, right_key_Pin) == GPIO_PIN_RESET) {
+        key = LV_KEY_RIGHT;
+    }
+
+    data->key   = key;
+    data->state = (key == 0) ? LV_INDEV_STATE_RELEASED : LV_INDEV_STATE_PRESSED;
+}
+
+/* ============================ demo events ============================ */
+
+static void slider_event_cb(lv_event_t * e)
+{
+    int32_t v = lv_slider_get_value(lv_event_get_target(e));
+
+    lv_arc_set_value(arc, v);
+    lv_bar_set_value(bar, v, LV_ANIM_ON);
+    lv_label_set_text_fmt(temp_label, "%d%%", (int)v);
+}
+
+static void btn_next_cb(lv_event_t * e)
+{
+    (void)e;
+    lv_scr_load_anim(screen2, LV_SCR_LOAD_ANIM_MOVE_LEFT, 300, 0, false);
+}
+
+static void btn_back_cb(lv_event_t * e)
+{
+    (void)e;
+    lv_scr_load_anim(screen1, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 300, 0, false);
+}
+
+static void dropdown_event_cb(lv_event_t * e)
+{
+    static const uint32_t colors[] = {0xFF3B30, 0x34C759, 0x007AFF};
+    lv_obj_t * dd = lv_event_get_target(e);
+    uint32_t sel = lv_dropdown_get_selected(dd);
+
+    lv_obj_set_style_bg_color(color_label, lv_color_hex(colors[sel]), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(color_label, LV_OPA_COVER, LV_PART_MAIN);
+}
+
+/* ============================ demo timers ============================ */
+
+static void clock_timer_cb(lv_timer_t * t)
+{
+    (void)t;
+    RTC_TimeTypeDef time = {0};
+
+    if (HAL_RTC_GetTime(&hrtc, &time, RTC_FORMAT_BIN) == HAL_OK) {
+        lv_label_set_text_fmt(clock_label, "%02u:%02u:%02u",
+                              time.Hours, time.Minutes, time.Seconds);
+    }
+}
+
+static void chart_timer_cb(lv_timer_t * t)
+{
+    (void)t;
+    static int32_t v1 = 50;
+    static int32_t v2 = 30;
+
+    v1 += (int32_t)lv_rand(0, 21) - 10;
+    v2 += (int32_t)lv_rand(0, 21) - 10;
+    if (v1 < 0)   v1 = 0;
+    if (v1 > 100) v1 = 100;
+    if (v2 < 0)   v2 = 0;
+    if (v2 > 100) v2 = 100;
+
+    lv_chart_set_next_value(chart, chart_ser1, v1);
+    lv_chart_set_next_value(chart, chart_ser2, v2);
+}
+
+static void led_anim_cb(void * obj, int32_t v)
+{
+    lv_led_set_brightness(obj, (uint8_t)v);
+}
+
+/* ============================ screens ============================ */
+
+static void create_screen1(void)
+{
+    lv_obj_t * scr = lv_obj_create(NULL);
+    screen1 = scr;
+    lv_obj_t * title;
+    lv_obj_t * row;
+    lv_obj_t * sw;
+    lv_obj_t * cb;
+    lv_obj_t * btn;
+    lv_group_t * group = lv_group_get_default();
+
+    /* screen background */
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x10141C), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
+
+    title = lv_label_create(scr);
+    lv_label_set_text(title, "LVGL on STM32L152");
+    lv_obj_set_pos(title, 8, 6);
+
+    clock_label = lv_label_create(scr);
+    lv_label_set_text(clock_label, "--:--:--");
+    lv_obj_set_pos(clock_label, 172, 6);
+
+    /* arc: shows the "value" driven by the slider below */
+    arc = lv_arc_create(scr);
+    lv_obj_set_size(arc, 150, 150);
+    lv_obj_set_pos(arc, 45, 28);
+    lv_arc_set_value(arc, 65);
+
+    temp_label = lv_label_create(scr);
+    lv_obj_set_size(temp_label, 150, 60);
+    lv_obj_set_pos(temp_label, 45, 78);
+    lv_obj_set_style_text_font(temp_label, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(temp_label, lv_color_white(), 0);
+    lv_obj_set_style_text_align(temp_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(temp_label, "65%");
+
+    /* slider drives arc + bar + label (see slider_event_cb) */
+    slider = lv_slider_create(scr);
+    lv_obj_set_size(slider, 200, 24);
+    lv_obj_set_pos(slider, 20, 196);
+    lv_slider_set_value(slider, 65, LV_ANIM_OFF);
+    lv_obj_add_event_cb(slider, slider_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    bar = lv_bar_create(scr);
+    lv_obj_set_size(bar, 200, 20);
+    lv_obj_set_pos(bar, 20, 230);
+    lv_bar_set_value(bar, 65, LV_ANIM_OFF);
+
+    row = lv_obj_create(scr);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, 200, 30);
+    lv_obj_set_pos(row, 20, 260);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    sw = lv_switch_create(row);
+    lv_obj_add_state(sw, LV_STATE_CHECKED);
+
+    cb = lv_checkbox_create(row);
+    lv_checkbox_set_text(cb, "Notify");
+
+    /* button: navigates to the second screen */
+    btn = lv_btn_create(scr);
+    lv_obj_set_size(btn, 200, 34);
+    lv_obj_set_pos(btn, 20, 294);
+    lv_obj_add_event_cb(btn, btn_next_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t * btn_label = lv_label_create(btn);
+    lv_label_set_text(btn_label, "Widgets  >>");
+    lv_obj_center(btn_label);
+
+    /* keypad navigation with the 3 physical buttons */
+    lv_group_add_obj(group, slider);
+    lv_group_add_obj(group, arc);
+    lv_group_add_obj(group, sw);
+    lv_group_add_obj(group, cb);
+    lv_group_add_obj(group, btn);
+}
+
+static void create_screen2(void)
+{
+    lv_obj_t * scr = lv_obj_create(NULL);
+    screen2 = scr;
+    lv_obj_t * back;
+    lv_obj_t * title;
+    lv_obj_t * roller;
+    lv_obj_t * dd;
+    lv_obj_t * lbl;
+    lv_group_t * group = lv_group_get_default();
+
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x10141C), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN);
+
+    back = lv_btn_create(scr);
+    lv_obj_set_size(back, 70, 28);
+    lv_obj_set_pos(back, 8, 6);
+    lv_obj_add_event_cb(back, btn_back_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t * back_label = lv_label_create(back);
+    lv_label_set_text(back_label, "<< Back");
+    lv_obj_center(back_label);
+
+    title = lv_label_create(scr);
+    lv_label_set_text(title, "Widget gallery");
+    lv_obj_set_pos(title, 96, 11);
+
+    /* live chart: two series updated every 400 ms by chart_timer_cb */
+    chart = lv_chart_create(scr);
+    lv_obj_set_size(chart, 200, 90);
+    lv_obj_set_pos(chart, 20, 44);
+    lv_chart_set_type(chart, LV_CHART_TYPE_LINE);
+    lv_chart_set_point_count(chart, 8);
+    lv_chart_set_range(chart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
+    chart_ser1 = lv_chart_add_series(chart, lv_color_hex(0x34C759), LV_CHART_AXIS_PRIMARY_Y);
+    chart_ser2 = lv_chart_add_series(chart, lv_color_hex(0x007AFF), LV_CHART_AXIS_PRIMARY_Y);
+    for (int i = 0; i < 8; i++) {
+        lv_chart_set_next_value(chart, chart_ser1, 40 + (i % 3) * 10);
+        lv_chart_set_next_value(chart, chart_ser2, 30 + (i % 4) * 8);
+    }
+
+    roller = lv_roller_create(scr);
+    lv_obj_set_size(roller, 90, 48);
+    lv_obj_set_pos(roller, 20, 148);
+    lv_roller_set_options(roller, "0\n1\n2\n3\n4", LV_ROLLER_MODE_NORMAL);
+
+    dd = lv_dropdown_create(scr);
+    lv_obj_set_size(dd, 90, 34);
+    lv_obj_set_pos(dd, 130, 154);
+    lv_dropdown_set_options(dd, "Red\nGreen\nBlue");
+    lv_obj_add_event_cb(dd, dropdown_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    color_label = lv_label_create(scr);
+    lv_obj_set_size(color_label, 200, 30);
+    lv_obj_set_pos(color_label, 20, 206);
+    lv_obj_set_style_text_align(color_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(color_label, lv_color_white(), 0);
+    lv_label_set_text(color_label, "dropdown selects the background");
+
+    /* animated LED: lv_anim + lv_rand driven timers */
+    led = lv_led_create(scr);
+    lv_obj_set_size(led, 28, 28);
+    lv_obj_set_pos(led, 24, 252);
+    lv_led_set_color(led, lv_color_hex(0x34C759));
+
+    lbl = lv_label_create(scr);
+    lv_obj_set_pos(lbl, 64, 258);
+    lv_label_set_text(lbl, "lv_led + lv_anim breathing");
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, led);
+    lv_anim_set_values(&a, LV_LED_BRIGHT_MAX, LV_LED_BRIGHT_MIN);
+    lv_anim_set_time(&a, 900);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    lv_anim_set_exec_cb(&a, led_anim_cb);
+    lv_anim_start(&a);
+
+    lv_group_add_obj(group, back);
+    lv_group_add_obj(group, roller);
+    lv_group_add_obj(group, dd);
+}
 
 /* USER CODE END 0 */
 
@@ -114,7 +483,37 @@ int main(void)
   MX_TIM2_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  /* Bring the display out of reset and initialize the ILI9341 */
+  ili9341_init();
 
+  /* LVGL: display and input device (tick source: HAL_GetTick via lv_conf.h) */
+  lv_init();
+
+  static lv_disp_draw_buf_t draw_buf;
+  static lv_disp_drv_t disp_drv;
+  lv_disp_drv_init(&disp_drv);
+  disp_drv.hor_res = ILI9341_HOR_RES;
+  disp_drv.ver_res = ILI9341_VER_RES;
+  disp_drv.flush_cb = lv_flush_cb;
+  lv_disp_draw_buf_init(&draw_buf, disp_buf, NULL, ILI9341_HOR_RES * ILI9341_BUF_LINES);
+  disp_drv.draw_buf = &draw_buf;
+  disp = lv_disp_drv_register(&disp_drv);
+
+  static lv_indev_drv_t indev_drv;
+  lv_indev_drv_init(&indev_drv);
+  indev_drv.type = LV_INDEV_TYPE_KEYPAD;
+  indev_drv.read_cb = keypad_read_cb;
+  indev = lv_indev_drv_register(&indev_drv);
+
+  /* Dark theme, blue primary color */
+  lv_theme_default_init(disp, lv_palette_main(LV_PALETTE_BLUE),
+                        lv_palette_main(LV_PALETTE_RED), true, NULL);
+
+  /* Demo UI */
+  create_screen1();
+  create_screen2();
+  lv_timer_create(clock_timer_cb, 500, NULL);
+  lv_timer_create(chart_timer_cb, 400, NULL);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -124,6 +523,14 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    lv_timer_handler();
+
+    if (lv_tick_elaps(led_blink_ms) >= 500) {
+      led_blink_ms = lv_tick_get();
+      HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+    }
+
+    HAL_Delay(5);
   }
   /* USER CODE END 3 */
 }
